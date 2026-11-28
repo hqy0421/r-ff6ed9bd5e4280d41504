@@ -121,55 +121,52 @@ def test_trial_report_heap():
     t3 = Trial("c", {})
     r3 = TrialReport(t3, 0.3)
     r4 = TrialReport(t3, -0.3)
-    h = TrialReportHeap(min_heap=True)
-    for r in [r1, r2, r3, r4]:
-        h.push(r)
-    assert "a" in h
-    assert "x" not in h
-    for r in [r4, r1, r2]:
-        assert h.pop() is r
-    assert 0 == len(h)
 
-    h = TrialReportHeap(min_heap=False)
-    for r in [r1, r2, r3, r4]:
-        h.push(r)
-    for r in [r1, r2, r4]:
-        assert r in list(h.values())
-    for r in [r2, r1, r4]:
-        assert h.pop() is r
-    assert 0 == len(h)
+    # The heap always keeps the worst report on top regardless of the
+    # (deprecated) min_heap flag, because the ranking rule is total and
+    # embedded in the reports themselves.
+    for min_heap in (True, False):
+        h = TrialReportHeap(min_heap=min_heap)
+        for r in [r1, r2, r3, r4]:
+            h.push(r)
+        assert "a" in h
+        assert "x" not in h
+        # worst first: r2 (0.2), then r1 (0.1), then r4 (-0.3)
+        for r in [r2, r1, r4]:
+            assert h.pop() is r
+        assert 0 == len(h)
 
     # test __lt__, the sort key is sort_metric!
     r5 = TrialReport(t1, metric=0.1, sort_metric=-0.1)
     r6 = TrialReport(t2, metric=0.2, sort_metric=-0.2)
     r7 = TrialReport(t3, metric=0.3, sort_metric=-0.3)
 
-    h = TrialReportHeap(min_heap=True)
+    h = TrialReportHeap()
     for r in [r7, r6, r5]:
         h.push(r)
-    for r in [r7, r6, r5]:
-        assert h.pop() is r
-    assert 0 == len(h)
-
-    r5 = TrialReport(t1, metric=0.1, cost=0.2, rung=5)
-    r6 = TrialReport(t2, metric=0.1, cost=0.3, rung=5)
-    r7 = TrialReport(t3, metric=0.1, cost=0.3, rung=6)
-
-    h = TrialReportHeap(min_heap=True)
-    for r in [r7, r6, r5]:
-        h.push(r)
+    # worst first: r5 (-0.1), r6 (-0.2), r7 (-0.3)
     for r in [r5, r6, r7]:
         assert h.pop() is r
     assert 0 == len(h)
 
-    # equal case
-    r8 = TrialReport(t1, metric=0.1, cost=0.3, rung=6)
-    r9 = TrialReport(t2, metric=0.1, cost=0.3, rung=6)
+    # equal metrics are resolved deterministically by trial id, never by
+    # insertion order
+    r8 = TrialReport(t1, metric=0.1)
+    r9 = TrialReport(t2, metric=0.1)
 
-    h = TrialReportHeap(min_heap=False)
+    h = TrialReportHeap()
     for r in [r8, r9]:
         h.push(r)
-    for r in [r8, r9]:
+    # "b" is the larger trial id, so it ranks worse and is popped first
+    for r in [r9, r8]:
+        assert h.pop() is r
+    assert 0 == len(h)
+
+    h = TrialReportHeap()
+    # reverse insertion order gives the identical outcome
+    for r in [r9, r8]:
+        h.push(r)
+    for r in [r9, r8]:
         assert h.pop() is r
     assert 0 == len(h)
 

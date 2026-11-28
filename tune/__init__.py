@@ -27,6 +27,7 @@ from tune.concepts.checkpoint import Checkpoint
 from tune.concepts.dataset import StudyResult, TuneDataset, TuneDatasetBuilder
 from tune.concepts.flow import (
     Monitor,
+    ReportRanker,
     Trial,
     TrialDecision,
     TrialReport,

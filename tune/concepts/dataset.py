@@ -14,6 +14,7 @@ from fugue import (
     FugueWorkflow,
     IterableDataFrame,
     LocalDataFrame,
+    PandasDataFrame,
     Transformer,
     WorkflowDataFrame,
     WorkflowDataFrames,
@@ -21,7 +22,7 @@ from fugue import (
 from triad import ParamDict, assert_or_throw, to_uuid
 
 from tune._utils import from_base64, to_base64
-from tune.concepts.flow import Trial
+from tune.concepts.flow import ReportRanker, Trial
 from tune.concepts.space import Space
 from tune.constants import (
     TUNE_DATASET_DF_PREFIX,
@@ -31,6 +32,7 @@ from tune.constants import (
     TUNE_REPORT,
     TUNE_REPORT_ID,
     TUNE_REPORT_METRIC,
+    TUNE_REPORT_TIEBREAKER,
     TUNE_TEMP_PATH,
 )
 from tune.exceptions import TuneCompileError
@@ -318,17 +320,59 @@ class StudyResult:
         Do not construct this class directly.
     """
 
-    def __init__(self, dataset: TuneDataset, result: WorkflowDataFrame):
+    def __init__(
+        self,
+        dataset: TuneDataset,
+        result: WorkflowDataFrame,
+        ranker: Optional[ReportRanker] = None,
+    ):
         self._dataset = dataset
+        self._ranker = ranker or ReportRanker()
         self._result = (
             result.persist()
-            .partition_by(TUNE_REPORT_ID, presort=TUNE_REPORT_METRIC)
-            .take(1)
+            .partition_by(TUNE_REPORT_ID)
+            .transform(
+                _DedupTransformer,
+                params=dict(sort_cols=self._sort_columns),
+            )
             .persist()
         )
 
+    @property
+    def ranker(self) -> ReportRanker:
+        """The deterministic ranking rule applied to this study"""
+        return self._ranker
+
+    @property
+    def _sort_columns(self) -> List[str]:
+        """Dataframe columns reproducing :meth:`ReportRanker.sort_key`"""
+        cols = [TUNE_REPORT_METRIC]
+        cols.extend(self._tiebreaker_columns)
+        cols.append(TUNE_REPORT_ID)
+        return cols
+
+    @property
+    def _tiebreaker_columns(self) -> List[str]:
+        return [
+            f"{TUNE_REPORT_TIEBREAKER}{i}"
+            for i in range(len(self._ranker.tiebreakers))
+        ]
+
+    @property
+    def _drop_columns(self) -> List[str]:
+        cols = [TUNE_REPORT_ID, TUNE_REPORT_METRIC, TUNE_REPORT]
+        cols.extend(self._tiebreaker_columns)
+        return cols
+
     def result(self, best_n: int = 0) -> WorkflowDataFrame:
-        """Get the top n results sorted by |SortMetric|
+        """Get the top n results sorted by the deterministic
+        :class:`~tune.concepts.flow.rank.ReportRanker`
+
+        The ordering is computed independently within each partition group
+        (the dataset partition keys), so ranking in one group never affects
+        another group. Ties of the main metric are resolved by the
+        configured tiebreaker metrics and finally the trial id, never by
+        the order in which reports arrived.
 
         :param best_n: number of result to get, defaults to 0.
           if `<=0` then it will return the entire result
@@ -337,21 +381,29 @@ class StudyResult:
         if best_n <= 0:
             return self._result
         if len(self._dataset.keys) == 0:
-            return self._result.take(n=best_n, presort=TUNE_REPORT_METRIC)
+            return self._result.transform(
+                _TopNTransformer,
+                params=dict(n=best_n, sort_cols=self._sort_columns),
+            )
         else:
-            return self._result.partition(
-                by=self._dataset.keys, presort=TUNE_REPORT_METRIC
-            ).take(best_n)
+            return self._result.partition(by=self._dataset.keys).transform(
+                _TopNTransformer,
+                params=dict(n=best_n, sort_cols=self._sort_columns),
+            )
 
     def next_tune_dataset(self, best_n: int = 0) -> TuneDataset:
         """Convert the result back to a new :class:`~.TuneDataset` to be
         used by the next steps.
 
+        The trials kept for the next SHA rung are exactly the ones selected
+        by the same deterministic ranking rule used by ASHA, so completion
+        order can never influence promotion.
+
         :param best_n: top n result to extract, defaults to 0 (entire result)
         :return: a new dataset for tuning
         """
         data = self.result(best_n).drop(
-            [TUNE_REPORT_ID, TUNE_REPORT_METRIC, TUNE_REPORT], if_exists=True
+            self._drop_columns, if_exists=True
         )
         return TuneDataset(data, dfs=self._dataset.dfs, keys=self._dataset.keys)
 
@@ -368,8 +420,11 @@ class StudyResult:
         """
         self._result = (
             self._result.union(other._result)
-            .partition_by(TUNE_REPORT_ID, presort=TUNE_REPORT_METRIC)
-            .take(1)
+            .partition_by(TUNE_REPORT_ID)
+            .transform(
+                _DedupTransformer,
+                params=dict(sort_cols=self._sort_columns),
+            )
             .persist()
         )
 
@@ -400,3 +455,51 @@ def _get_trials_from_row(row: Dict[str, Any], with_dfs: bool = True) -> Iterable
                         dfs[key] = pd.read_parquet(handler)
         for params in from_base64(row[TUNE_DATASET_TRIALS]):
             yield params.with_dfs(dfs)
+
+
+class _RankedTransformer(Transformer):
+    """Common logic: stably sort a logical partition by the deterministic
+    ranking columns (all ascending, smaller-better).
+
+    The last sort column is always the trial id, so the ordering is a total
+    order and never depends on the physical row arrival order. Invalid
+    (NaN) values are already materialized as the worst value when the
+    report rows are produced.
+    """
+
+    def get_output_schema(self, df: DataFrame) -> Any:
+        return df.schema
+
+    def _sorted(self, df: LocalDataFrame) -> pd.DataFrame:
+        sort_cols = self.params.get_or_throw("sort_cols", list)
+        return df.as_pandas().sort_values(sort_cols, ascending=True, kind="mergesort")
+
+
+class _DedupTransformer(_RankedTransformer):
+    """Keep only the best report of every trial id.
+
+    Partitioning by trial id happens through the workflow partition spec
+    (see :class:`StudyResult`); each invocation therefore handles one
+    trial and returns its single best row.
+    """
+
+    def transform(self, df: LocalDataFrame) -> LocalDataFrame:
+        return PandasDataFrame(
+            self._sorted(df).head(1).reset_index(drop=True),
+            self.output_schema,
+            pandas_df_wrapper=True,
+        )
+
+
+class _TopNTransformer(_RankedTransformer):
+    """Keep the top ``n`` rows of each partition group under the
+    deterministic ranking rule.
+    """
+
+    def transform(self, df: LocalDataFrame) -> LocalDataFrame:
+        n = self.params.get_or_throw("n", int)
+        return PandasDataFrame(
+            self._sorted(df).head(n).reset_index(drop=True),
+            self.output_schema,
+            pandas_df_wrapper=True,
+        )

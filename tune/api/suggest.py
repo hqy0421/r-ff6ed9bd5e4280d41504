@@ -11,10 +11,10 @@ from tune.api.optimize import (
     optimize_by_sha,
     optimize_noniterative,
 )
-from tune.concepts.flow import TrialReport
+from tune.concepts.flow import ReportRanker, TrialReport
 from tune.concepts.logger import make_logger
 from tune.concepts.space import Space
-from tune.constants import TUNE_DATASET_DF_DEFAULT_NAME, TUNE_REPORT, TUNE_REPORT_METRIC
+from tune.constants import TUNE_DATASET_DF_DEFAULT_NAME, TUNE_REPORT
 from tune.exceptions import TuneCompileError
 
 
@@ -35,6 +35,7 @@ def suggest_for_noniterative_objective(
     shuffle_candidates: bool = True,
     execution_engine: Any = None,
     execution_engine_conf: Any = None,
+    ranker: Optional[ReportRanker] = None,
 ) -> List[TrialReport]:
     """Given non-iterative ``objective``, ``space`` and (optional) dataframe,
     suggest the best parameter combinations.
@@ -92,6 +93,7 @@ def suggest_for_noniterative_objective(
         logger=logger,
         stopper=stopper,
         stop_check_interval=stop_check_interval,
+        ranker=ranker,
     )
     study.result(top_n).yield_dataframe_as("result")
 
@@ -115,6 +117,7 @@ def suggest_by_sha(
     distributed: Optional[bool] = None,
     execution_engine: Any = None,
     execution_engine_conf: Any = None,
+    ranker: Optional[ReportRanker] = None,
 ) -> List[TrialReport]:
     assert_or_throw(
         not space.has_stochastic,
@@ -138,6 +141,7 @@ def suggest_by_sha(
         checkpoint_path=temp_path,
         distributed=distributed,
         monitor=monitor,
+        ranker=ranker,
     )
     study.result(top_n).yield_dataframe_as("result")
 
@@ -160,6 +164,7 @@ def suggest_by_hyperband(
     distributed: Optional[bool] = None,
     execution_engine: Any = None,
     execution_engine_conf: Any = None,
+    ranker: Optional[ReportRanker] = None,
 ) -> List[TrialReport]:
     assert_or_throw(
         not space.has_stochastic,
@@ -183,6 +188,7 @@ def suggest_by_hyperband(
         checkpoint_path=temp_path,
         distributed=distributed,
         monitor=monitor,
+        ranker=ranker,
     )
     study.result(top_n).yield_dataframe_as("result")
 
@@ -204,6 +210,7 @@ def suggest_by_continuous_asha(
     monitor: Any = None,
     execution_engine: Any = None,
     execution_engine_conf: Any = None,
+    ranker: Optional[ReportRanker] = None,
 ) -> List[TrialReport]:
     assert_or_throw(
         not space.has_stochastic,
@@ -226,6 +233,7 @@ def suggest_by_continuous_asha(
         plan=plan,
         checkpoint_path=temp_path,
         monitor=monitor,
+        ranker=ranker,
     )
     study.result(top_n).yield_dataframe_as("result")
 
@@ -242,9 +250,6 @@ def _run(
     execution_engine_conf: Any,
     logger: Any = None,
 ) -> List[TrialReport]:
-    def _safe(xx):
-        return float("inf") if xx is None else float(xx)
-
     try:
         rows = list(
             dag.run(
@@ -252,10 +257,13 @@ def _run(
                 conf=execution_engine_conf,
             )["result"].as_dict_iterable()
         )
-        result = [
-            from_base64(r[TUNE_REPORT])
-            for r in sorted(rows, key=lambda r: _safe(r[TUNE_REPORT_METRIC]))
-        ]
+        # Apply the deterministic ranking rule embedded in the reports
+        # (tiebreaker metrics + trial id) instead of relying on raw metric
+        # order, so equal metrics never depend on dataframe row order.
+        result = sorted(
+            (from_base64(r[TUNE_REPORT]) for r in rows),
+            key=lambda report: report.ranker.sort_key(report),
+        )
         if len(result) > 0 and logger is not None:
             try:
                 with make_logger(logger) as p_logger:

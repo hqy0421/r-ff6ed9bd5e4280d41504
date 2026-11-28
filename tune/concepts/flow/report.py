@@ -5,9 +5,14 @@ from typing import Any, Dict, Iterable, List, Optional, Set
 from triad import SerializableRLock
 from triad.utils.convert import to_datetime
 from tune._utils import to_base64
+from tune.concepts.flow.rank import ReportRanker
 from tune.concepts.flow.trial import Trial
 from tune.concepts.space.parameters import TuningParametersTemplate, to_template
-from tune.constants import TUNE_REPORT, TUNE_REPORT_ID, TUNE_REPORT_METRIC
+from tune.constants import TUNE_REPORT, TUNE_REPORT_ID
+
+# The ranking rule used when a report (or a deserialized legacy report)
+# does not carry an explicit ranker.
+_DEFAULT_RANKER = ReportRanker()
 
 
 class TrialReport:
@@ -26,6 +31,13 @@ class TrialReport:
     :param sort_metric: the metric for comparison, defaults to None. It must be
       smaller better. If not set, it implies the ``metric`` is ``sort_metric`` and
       it is smaller better
+    :param tiebreaker_metrics: extra metrics designated to break ties of
+      ``sort_metric``, defaults to None. Only the names configured on the
+      :class:`~tune.concepts.flow.rank.ReportRanker` are used; missing or
+      non-finite values are always ranked as the worst instead of as the best
+    :param ranker: the deterministic ranking rule shared with the judges and
+      :class:`~tune.concepts.dataset.StudyResult`, defaults to None which means
+      a ranker without extra tiebreakers
     :param log_time: the time generating this report, defaults to None. If None, current
       time will be used
 
@@ -44,6 +56,8 @@ class TrialReport:
         cost: float = 1.0,
         rung: int = 0,
         sort_metric: Any = None,
+        tiebreaker_metrics: Optional[Dict[str, float]] = None,
+        ranker: Optional[ReportRanker] = None,
         log_time: Any = None,
     ):
         self._trial = trial.with_dfs({})
@@ -56,6 +70,8 @@ class TrialReport:
         else:
             self._params = to_template(params)
         self._metadata = metadata or {}
+        self._tiebreaker_metrics = dict(tiebreaker_metrics or {})
+        self._ranker = ranker or _DEFAULT_RANKER
         self._log_time = datetime.now() if log_time is None else to_datetime(log_time)
 
     def copy(self) -> "TrialReport":
@@ -76,6 +92,8 @@ class TrialReport:
             cost=self._cost,
             rung=self._rung,
             sort_metric=self._sort_metric,
+            tiebreaker_metrics=self._tiebreaker_metrics,
+            ranker=self._ranker,
             log_time=self.log_time,
         )
 
@@ -89,6 +107,7 @@ class TrialReport:
                 cost=self._cost,
                 rung=self._rung,
                 sort_metric=self._sort_metric,
+                tiebreaker_metrics=self._tiebreaker_metrics,
                 log_time=self.log_time,
             )
         )
@@ -156,6 +175,38 @@ class TrialReport:
         """The metadata from the objective output"""
         return self._metadata
 
+    @property
+    def tiebreaker_metrics(self) -> Dict[str, float]:
+        """The extra metrics that may break ties of :meth:`~.sort_metric`"""
+        return self._tiebreaker_metrics
+
+    @property
+    def ranker(self) -> ReportRanker:
+        """The deterministic ranking rule applied to this report"""
+        return self._ranker
+
+    def with_ranker(self, ranker: ReportRanker) -> "TrialReport":
+        """Construct a new report object with the new ranking rule
+
+        :param ranker: new ranker
+        :return: a new object with the updated ranker
+        """
+        t = self.copy()
+        t._ranker = ranker
+        return t
+
+    def with_tiebreaker_metrics(
+        self, tiebreaker_metrics: Dict[str, float]
+    ) -> "TrialReport":
+        """Construct a new report object with the new tiebreaker metrics
+
+        :param tiebreaker_metrics: new extra tiebreaker metrics
+        :return: a new object with the updated tiebreaker metrics
+        """
+        t = self.copy()
+        t._tiebreaker_metrics = dict(tiebreaker_metrics)
+        return t
+
     def with_cost(self, cost: float) -> "TrialReport":
         """Construct a new report object with the new ``cost``
 
@@ -208,6 +259,8 @@ class TrialReport:
             "_cost",
             "_rung",
             "_sort_metric",
+            "_tiebreaker_metrics",
+            "_ranker",
             "_log_time",
         ]
         return {k: self.__dict__[k] for k in keys}
@@ -215,6 +268,10 @@ class TrialReport:
     def __setstate__(self, d: Dict[str, Any]) -> None:
         for k, v in d.items():
             self.__dict__[k] = v
+        # Backward compatibility: reports pickled before the deterministic
+        # ranking rule was introduced carry neither field.
+        self.__dict__.setdefault("_tiebreaker_metrics", {})
+        self.__dict__.setdefault("_ranker", _DEFAULT_RANKER)
 
     def fill_dict(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """Fill a row of :class:`~tune.concepts.dataset.StudyResult` with
@@ -224,27 +281,48 @@ class TrialReport:
         :return: the updated ``data``
         """
         data[TUNE_REPORT_ID] = self.trial_id
-        data[TUNE_REPORT_METRIC] = self.sort_metric
         data[TUNE_REPORT] = to_base64(self)
+        self._ranker.fill_dict(self, data)
         return data
 
 
 class TrialReportHeap:
+    """A heap of :class:`TrialReport` ordered by the deterministic
+    :class:`~tune.concepts.flow.rank.ReportRanker` embedded in each report.
+
+    Popping always returns the worst report of the heap (smaller-better
+    ordering), so keeping a fixed capacity retains the best reports without
+    the outcome depending on insertion order. Equal metrics are broken by
+    the designated tiebreaker metrics and finally by ``trial_id``.
+
+    :param min_heap: deprecated and ignored. The ordering is fully
+      determined by :attr:`TrialReport.ranker`; it is kept only for
+      backward compatibility of the constructor.
+    """
+
     class _Wrapper:
         def __init__(self, report: TrialReport, min_heap: bool):
             self.report = report
-            self.min_heap = min_heap
 
         def __lt__(self, other: "TrialReportHeap._Wrapper") -> bool:
-            k1 = (self.report.sort_metric, self.report.cost, self.report.rung)
-            k2 = (other.report.sort_metric, other.report.cost, other.report.rung)
-            return k1 < k2 if self.min_heap else k2 < k1
+            # heapq is a min heap, while the rung heaps keep the *worst*
+            # report on top to evict it. Therefore order by the reversed
+            # ranking key: the largest key (worst report) is the smallest
+            # wrapper. Every internal path embeds the same ranker in all
+            # reports of one heap; fall back to this report's rule if a
+            # heap is ever populated with mixed configurations directly.
+            ranker = self.report.ranker
+            if other.report.ranker == ranker:
+                return ranker.sort_key(other.report) < ranker.sort_key(self.report)
+            return other.report.ranker.sort_key(
+                other.report
+            ) < self.report.ranker.sort_key(self.report)
 
         @property
         def trial_id(self) -> str:
             return self.report.trial_id
 
-    def __init__(self, min_heap: bool):
+    def __init__(self, min_heap: bool = True):
         self._data: List[TrialReportHeap._Wrapper] = []
         self._ids: Set[str] = set()
         self._min_heap = min_heap
@@ -283,9 +361,8 @@ class TrialReportLogger:
     def on_report(self, report: TrialReport) -> bool:
         with self._lock:
             updated = False
-            if (
-                self._best_report is None
-                or report.sort_metric < self._best_report.sort_metric
+            if self._best_report is None or report.ranker.is_better(
+                report, self._best_report
             ):
                 self._best_report = report
                 updated = True

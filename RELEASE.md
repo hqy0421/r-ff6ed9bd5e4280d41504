@@ -1,5 +1,18 @@
 # Release Notes
 
+## Unreleased
+
+-  Unify the tie-breaking rule of SHA and ASHA with a single deterministic
+   `ReportRanker`: within the same group and rung, equal metrics are broken by
+   the explicitly designated tiebreaker metrics and then by `trial_id`, so
+   training completion or arrival order can never decide promotion or the
+   final winners
+-  Missing and non-finite (`NaN`) metric or tiebreaker values are always
+   ranked as the worst and can never be selected as the best; real
+   infinities remain legitimate extreme values
+-  Ranking is isolated per partition group, and the dataframe (SHA) path
+   applies the exact same ordering as the heap (ASHA) path
+
 ## 0.1.7
 
 -  Remove dependency on package `fs`

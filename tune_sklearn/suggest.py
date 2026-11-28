@@ -9,7 +9,7 @@ from tune import (
     optimize_noniterative,
 )
 from tune._utils import from_base64
-from tune.constants import TUNE_REPORT, TUNE_REPORT_METRIC
+from tune.constants import TUNE_REPORT
 
 from tune_sklearn.objective import SKCVObjective, SKObjective
 
@@ -65,10 +65,10 @@ def suggest_sk_models(
             conf=execution_engine_conf,
         )["result"].as_dict_iterable()
     )
-    return [
-        from_base64(r[TUNE_REPORT])
-        for r in sorted(rows, key=lambda r: r[TUNE_REPORT_METRIC])
-    ]
+    return sorted(
+        (from_base64(r[TUNE_REPORT]) for r in rows),
+        key=lambda report: report.ranker.sort_key(report),
+    )
 
 
 def suggest_sk_models_by_cv(
@@ -122,7 +122,7 @@ def suggest_sk_models_by_cv(
             conf=execution_engine_conf,
         )["result"].as_dict_iterable()
     )
-    return [
-        from_base64(r[TUNE_REPORT])
-        for r in sorted(rows, key=lambda r: r[TUNE_REPORT_METRIC])
-    ]
+    return sorted(
+        (from_base64(r[TUNE_REPORT]) for r in rows),
+        key=lambda report: report.ranker.sort_key(report),
+    )

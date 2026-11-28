@@ -13,7 +13,7 @@ from tune.api.factory import (
     parse_noniterative_stopper,
 )
 from tune.concepts.dataset import StudyResult, TuneDataset
-from tune.concepts.flow import TrialReport
+from tune.concepts.flow import ReportRanker, TrialReport
 from tune.iterative.asha import ASHAJudge, RungHeap
 from tune.iterative.sha import _NonIterativeObjectiveWrapper
 from tune.iterative.study import IterativeStudy
@@ -29,12 +29,13 @@ def optimize_noniterative(
     monitor: Any = None,
     stopper: Any = None,
     stop_check_interval: Any = None,
+    ranker: Optional[ReportRanker] = None,
 ) -> StudyResult:
     _objective = parse_noniterative_objective(objective)
     _optimizer = parse_noniterative_local_optimizer(optimizer)
     _stopper = parse_noniterative_stopper(stopper)
     _monitor = parse_monitor(monitor)
-    study = NonIterativeStudy(_objective, _optimizer)
+    study = NonIterativeStudy(_objective, _optimizer, ranker=ranker)
     return study.optimize(
         dataset,
         distributed=distributed,
@@ -52,17 +53,24 @@ def optimize_by_sha(
     checkpoint_path: str = "",
     distributed: Optional[bool] = None,
     monitor: Any = None,
+    ranker: Optional[ReportRanker] = None,
 ) -> StudyResult:
     _objective = parse_iterative_objective(objective)
     _monitor = parse_monitor(monitor)
+    _ranker = ranker or ReportRanker()
     checkpoint_path = TUNE_OBJECT_FACTORY.get_path_or_temp(checkpoint_path)
     path = os.path.join(checkpoint_path, str(uuid4()))
+    result: Any = None
     for budget, keep in plan:
         obj = _NonIterativeObjectiveWrapper(
             _objective, checkpoint_path=path, budget=budget
         )
         result = optimize_noniterative(
-            obj, dataset, distributed=distributed, monitor=_monitor
+            obj,
+            dataset,
+            distributed=distributed,
+            monitor=_monitor,
+            ranker=_ranker,
         )
         dataset = result.next_tune_dataset(keep)
     return result
@@ -75,8 +83,10 @@ def optimize_by_hyperband(
     checkpoint_path: str = "",
     distributed: Optional[bool] = None,
     monitor: Any = None,
+    ranker: Optional[ReportRanker] = None,
 ) -> StudyResult:
     _monitor = parse_monitor(monitor)
+    _ranker = ranker or ReportRanker()
     weights = [float(p[0][1]) for p in plans]
     datasets = dataset.split(weights, seed=0)
     result: Any = None
@@ -88,6 +98,7 @@ def optimize_by_hyperband(
             checkpoint_path=checkpoint_path,
             distributed=distributed,
             monitor=_monitor,
+            ranker=_ranker,
         )
         if result is None:
             result = r
@@ -107,9 +118,11 @@ def optimize_by_continuous_asha(
         Callable[[TrialReport, List[TrialReport], List[RungHeap]], bool]
     ] = None,
     monitor: Any = None,
+    ranker: Optional[ReportRanker] = None,
 ) -> StudyResult:
     _objective = parse_iterative_objective(objective)
     _monitor = parse_monitor(monitor)
+    _ranker = ranker or ReportRanker()
     checkpoint_path = TUNE_OBJECT_FACTORY.get_path_or_temp(checkpoint_path)
     judge = ASHAJudge(
         schedule=plan,
@@ -117,9 +130,12 @@ def optimize_by_continuous_asha(
         study_early_stop=study_early_stop,
         trial_early_stop=trial_early_stop,
         monitor=_monitor,
+        ranker=_ranker,
     )
     path = os.path.join(checkpoint_path, str(uuid4()))
     fs, uri = fsspec.core.url_to_fs(path)
     fs.makedirs(uri, exist_ok=True)
-    study = IterativeStudy(_objective, checkpoint_path=path)
+    study = IterativeStudy(
+        _objective, checkpoint_path=path, ranker=_ranker
+    )
     return study.optimize(dataset, judge=judge)

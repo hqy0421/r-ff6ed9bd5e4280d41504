@@ -1,8 +1,10 @@
+import math
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from triad import SerializableRLock, to_uuid
 from tune.concepts.flow import (
     Monitor,
+    ReportRanker,
     Trial,
     TrialDecision,
     TrialJudge,
@@ -15,7 +17,7 @@ class RungHeap:
     def __init__(self, n: int):
         self._lock = SerializableRLock()
         self._n = n
-        self._heap = TrialReportHeap(min_heap=False)
+        self._heap = TrialReportHeap()
         self._bests: List[float] = []
 
     def __len__(self) -> int:
@@ -50,12 +52,21 @@ class RungHeap:
 
     def push(self, report: TrialReport) -> bool:
         with self._lock:
-            if len(self) == 0:
+            # Only real sort metrics can become "best"; a NaN metric is an
+            # invalid result and must never be ranked as the best. Before
+            # any valid report arrives the best stays NaN.
+            if math.isnan(report.sort_metric):
+                best = self.best if len(self._bests) > 0 else float("nan")
+            elif len(self._bests) == 0 or math.isnan(self.best):
                 best = report.sort_metric
             else:
                 best = min(self.best, report.sort_metric)
             self._heap.push(report)
             self._bests.append(best)
+            # The heap keeps the worst report on top. When the capacity is
+            # exceeded the popped report is the deterministic loser
+            # (ties are resolved by tiebreaker metrics and trial id), so
+            # promotion never depends on completion order.
             return (
                 len(self._heap) <= self._n
                 or self._heap.pop().trial_id != report.trial_id
@@ -82,13 +93,11 @@ class _PerTrial:
                 reasons.append("trial early stop")
         if self._active:
             self._history.append(report)
+            # Apply the shared ranking rule so the heap ordering and the
+            # final StudyResult ordering are guaranteed identical.
+            report = report.with_ranker(self._parent._parent.ranker)
             can_push = self._parent._rungs[report.rung].push(report)
             if not can_push:
-                # data = sorted(
-                #     (x for x in self._parent._rungs[report.rung].values()),
-                #     key=lambda x: x["sort_metric"],
-                # )
-                # reasons.append("not best: " + json.dumps(data))
                 reasons.append("not best")
             return can_push, ", ".join(reasons)
         return False, ", ".join(reasons)
@@ -96,18 +105,21 @@ class _PerTrial:
     def judge(self, report: TrialReport) -> TrialDecision:
         if report.rung >= len(self._parent._parent.schedule) - 1:
             self._history.append(report)
+            report = report.with_ranker(self._parent._parent.ranker)
             self._parent._rungs[report.rung].push(report)
             return TrialDecision(
                 report, budget=0, should_checkpoint=True, reason="last"
             )
         promote, reason = self.can_promote(report)
         if not promote:
+            stopped = report.with_ranker(self._parent._parent.ranker)
             return TrialDecision(
-                report, budget=0, should_checkpoint=True, reason=reason
+                stopped, budget=0, should_checkpoint=True, reason=reason
             )
         next_budget = self._parent.get_budget(report.trial, report.rung + 1)
+        promoted = report.with_ranker(self._parent._parent.ranker)
         return TrialDecision(
-            report,
+            promoted,
             budget=next_budget,
             should_checkpoint=next_budget <= 0
             or self._parent._parent.always_checkpoint,
@@ -163,6 +175,7 @@ class ASHAJudge(TrialJudge):
             Callable[[TrialReport, List[TrialReport], List[RungHeap]], bool]
         ] = None,
         monitor: Optional[Monitor] = None,
+        ranker: Optional[ReportRanker] = None,
     ):
         super().__init__(monitor=monitor)
         self._lock = SerializableRLock()
@@ -171,6 +184,7 @@ class ASHAJudge(TrialJudge):
         self._always_checkpoint = always_checkpoint
         self._study_early_stop = study_early_stop or _default_study_early_stop
         self._trial_early_stop = trial_early_stop or _default_trial_early_stop
+        self._ranker = ranker or ReportRanker()
 
     @property
     def schedule(self) -> List[Tuple[float, int]]:
@@ -179,6 +193,11 @@ class ASHAJudge(TrialJudge):
     @property
     def always_checkpoint(self) -> bool:
         return self._always_checkpoint
+
+    @property
+    def ranker(self) -> ReportRanker:
+        """The deterministic ranking rule shared by all rungs and groups"""
+        return self._ranker
 
     def can_accept(self, trial: Trial) -> bool:
         return self._get_judge(trial).can_accept(trial)

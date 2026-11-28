@@ -5,9 +5,19 @@ from fugue import ArrayDataFrame, DataFrame, ExecutionEngine
 from triad import assert_or_throw
 from tune._utils import run_monitored_process
 from tune.concepts.dataset import StudyResult, TuneDataset, _get_trials_from_row
-from tune.concepts.flow import RemoteTrialJudge, TrialCallback, TrialJudge, TrialReport
+from tune.concepts.flow import (
+    RemoteTrialJudge,
+    ReportRanker,
+    TrialCallback,
+    TrialJudge,
+    TrialReport,
+)
 from tune.concepts.flow.judge import Monitor, NoOpTrailJudge
-from tune.constants import TUNE_REPORT_ADD_SCHEMA, TUNE_STOPPER_DEFAULT_CHECK_INTERVAL
+from tune.constants import (
+    TUNE_REPORT_ADD_SCHEMA,
+    TUNE_REPORT_TIEBREAKER,
+    TUNE_STOPPER_DEFAULT_CHECK_INTERVAL,
+)
 from tune.exceptions import TuneCompileError, TuneInterrupted
 from tune.noniterative.objective import (
     NonIterativeObjectiveFunc,
@@ -36,9 +46,18 @@ class NonIterativeStudy:
         self,
         objective: NonIterativeObjectiveFunc,
         optimizer: NonIterativeObjectiveLocalOptimizer,
+        ranker: Optional[ReportRanker] = None,
     ):
         self._objective = objective
         self._optimizer = optimizer
+        self._ranker = ranker or ReportRanker()
+
+    @property
+    def _output_schema(self) -> str:
+        schema = TUNE_REPORT_ADD_SCHEMA
+        for i in range(len(self._ranker.tiebreakers)):
+            schema += f",{TUNE_REPORT_TIEBREAKER}{i}:double"
+        return schema
 
     def optimize(  # noqa: C901
         self,
@@ -59,9 +78,10 @@ class NonIterativeStudy:
             _interval: Any = None
         else:
             _interval = stop_check_interval or TUNE_STOPPER_DEFAULT_CHECK_INTERVAL
+        out_schema = self._output_schema
 
         def compute_processor(engine: ExecutionEngine, df: DataFrame) -> DataFrame:
-            out_schema = df.schema + TUNE_REPORT_ADD_SCHEMA
+            schema = df.schema + out_schema
 
             def get_rows() -> Iterable[Any]:
                 for row in self._compute_transformer(
@@ -70,11 +90,11 @@ class NonIterativeStudy:
                     stop_check_interval=_interval,
                     logger=logger,
                 ):
-                    yield [row[k] for k in out_schema.names]
+                    yield [row[k] for k in schema.names]
 
             # TODO: need to add back execution_engine for engine aware optimizers
             # t._execution_engine = engine  # type:ignore
-            return ArrayDataFrame(get_rows(), out_schema)
+            return ArrayDataFrame(get_rows(), schema)
 
         def preprocess(df: DataFrame) -> DataFrame:
             if judge is not None:
@@ -93,7 +113,7 @@ class NonIterativeStudy:
                 .per_row()
                 .transform(
                     self._compute_transformer,
-                    schema=f"*,{TUNE_REPORT_ADD_SCHEMA}",
+                    schema=f"*,{out_schema}",
                     callback=entrypoint,
                     params=dict(stop_check_interval=_interval, logger=logger),
                 )
@@ -101,7 +121,7 @@ class NonIterativeStudy:
 
         res.persist().output(postprocess)
 
-        return StudyResult(dataset=dataset, result=res)
+        return StudyResult(dataset=dataset, result=res, ranker=self._ranker)
 
     def _get_distributed(self, distributed: Optional[bool]) -> bool:
         if distributed is None:
@@ -133,7 +153,7 @@ class NonIterativeStudy:
                         # monitor only
                         report = self._local_process_trial(row, n, logger)
                         j.judge(report)
-                        yield report.fill_dict(dict(row))
+                        yield self._rank_report(report).fill_dict(dict(row))
                     elif j.can_accept(trial):
                         try:
                             report = run_monitored_process(
@@ -146,10 +166,16 @@ class NonIterativeStudy:
                         except TuneInterrupted:
                             continue
                         j.judge(report)
-                        yield report.fill_dict(dict(row))
+                        yield self._rank_report(report).fill_dict(dict(row))
                 else:
                     report = self._local_process_trial(row, n, logger)
-                    yield report.fill_dict(dict(row))
+                    yield self._rank_report(report).fill_dict(dict(row))
+
+    def _rank_report(self, report: TrialReport) -> TrialReport:
+        """Attach the shared deterministic ranking rule to a report"""
+        if report.ranker == self._ranker:
+            return report
+        return report.with_ranker(self._ranker)
 
     def _local_process_trial(
         self, row: Dict[str, Any], idx: int, logger: Any

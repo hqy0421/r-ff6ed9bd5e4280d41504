@@ -60,7 +60,9 @@ class HyperoptLocalOptimizer(NonIterativeObjectiveLocalOptimizer):
                         with lock:
                             if len(best_report) == 0:
                                 best_report.append(report)
-                            elif report.sort_metric < best_report[0].sort_metric:
+                            elif report.ranker.is_better(
+                                report, best_report[0]
+                            ):
                                 best_report[0] = report
                             s_logger.log_report(best_report[0])
                         return {

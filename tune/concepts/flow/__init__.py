@@ -8,5 +8,6 @@ from tune.concepts.flow.judge import (
     TrialDecision,
     TrialJudge,
 )
+from tune.concepts.flow.rank import ReportRanker
 from tune.concepts.flow.report import TrialReport, TrialReportHeap, TrialReportLogger
 from tune.concepts.flow.trial import Trial
